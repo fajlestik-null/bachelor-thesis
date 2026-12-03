@@ -28,7 +28,7 @@ sudo apt install build-essential pkg-config libnfc-dev libssl-dev libnfc-bin git
 ```
 
 ----------------------------------------------------------------------
-### Additional seup for WSL (skip down if not needed)
+### Additional setup for WSL (skip down if not needed)
 Open PowerShell (as Administrator) in Windows and type:
 ```
 winget install --interactive --exact dorssel.usbipd-win

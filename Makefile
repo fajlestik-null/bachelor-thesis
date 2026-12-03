@@ -1,4 +1,4 @@
-TARGET	= ev1_test
+TARGET	= test
 LIB_DIR	= ./lib
 LIB_BUILD = $(LIB_DIR)/build
 
