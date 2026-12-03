@@ -225,7 +225,11 @@ struct mifare_desfire_tag
     uint8_t *crypto_buffer;
     size_t crypto_buffer_size;
     uint32_t selected_application;
+    bool version_cached;
+    struct mifare_desfire_version_info cached_version;
 };
+
+
 
 struct mifare_key_deriver
 {

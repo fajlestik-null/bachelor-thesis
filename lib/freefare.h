@@ -448,6 +448,15 @@ extern "C"
 		} settings;
 	};
 
+	enum mifare_desfire_generation
+	{
+		MIFARE_DESFIRE_UNKNOWN = 0,
+		MIFARE_DESFIRE_D40,
+		MIFARE_DESFIRE_EV1,
+		MIFARE_DESFIRE_EV2,
+		MIFARE_DESFIRE_EV3
+	};
+
 	FreefareTag mifare_desfire_tag_new(nfc_device *device, nfc_target target);
 	void mifare_desfire_tag_free(FreefareTag tags);
 
@@ -476,6 +485,7 @@ extern "C"
 	int mifare_desfire_select_application(FreefareTag tag, MifareDESFireAID aid);
 	int mifare_desfire_format_picc(FreefareTag tag);
 	int mifare_desfire_get_version(FreefareTag tag, struct mifare_desfire_version_info *version_info);
+	enum mifare_desfire_generation mifare_desfire_version_get_generation(const struct mifare_desfire_version_info *version_info);
 	int mifare_desfire_free_mem(FreefareTag tag, uint32_t *size);
 	int mifare_desfire_set_configuration(FreefareTag tag, bool disable_format, bool enable_random_uid);
 	int mifare_desfire_set_default_key(FreefareTag tag, MifareDESFireKey key);

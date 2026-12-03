@@ -380,6 +380,7 @@ int mifare_desfire_connect(FreefareTag tag)
         MIFARE_DESFIRE(tag)->last_pcd_error = OPERATION_OK;
         MIFARE_DESFIRE(tag)->authenticated_key_no = NOT_YET_AUTHENTICATED;
         MIFARE_DESFIRE(tag)->selected_application = 0;
+        MIFARE_DESFIRE(tag)->version_cached = false;
     }
     else
     {
@@ -1074,7 +1075,31 @@ int mifare_desfire_get_version(FreefareTag tag, struct mifare_desfire_version_in
     if (!p)
         return errno = EINVAL, -1;
 
+    memcpy((&MIFARE_DESFIRE(tag)->cached_version), version_info, sizeof(*version_info));
+    MIFARE_DESFIRE(tag)->version_cached = true;
+
     return 0;
+}
+
+enum mifare_desfire_generation
+mifare_desfire_version_get_generation(const struct mifare_desfire_version_info *version_info)
+{
+    if (!version_info || version_info->hardware.type != 0x01)
+        return MIFARE_DESFIRE_UNKNOWN;
+
+    switch (version_info->hardware.version_major)
+    {
+    case 0x00:
+        return MIFARE_DESFIRE_D40;
+    case 0x01:
+        return MIFARE_DESFIRE_EV1;
+    case 0x12:
+        return MIFARE_DESFIRE_EV2;
+    case 0x33:
+        return MIFARE_DESFIRE_EV3;
+    default:
+        return MIFARE_DESFIRE_UNKNOWN;
+    }
 }
 
 int mifare_desfire_free_mem(FreefareTag tag, uint32_t *size)
