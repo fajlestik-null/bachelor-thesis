@@ -146,16 +146,20 @@ void *assert_crypto_buffer_size(FreefareTag tag, size_t nbytes);
 #define MIFARE_ULTRALIGHT_MAX_PAGE_COUNT 0x30
 // Default timeout (ms) for tag operations
 #define MIFARE_DEFAULT_TIMEOUT 2000
+#define EV2_KEY_SIZE 16 
+#define EV2_BLOCK_SIZE 16 
+#define EV2_TI_SIZE 4 
+#define EV2_MACT_SIZE 8
 
-/*
- * This structure is common to all supported MIFARE targets but shall not be
- * used directly (it's some kind of abstract class).  All members in this
- * structure are initialized by freefare_get_tags().
- *
- * Extra members in derived classes are initialized in the correpsonding
- * mifare_*_connect() function.
- */
-struct freefare_tag
+    /*
+     * This structure is common to all supported MIFARE targets but shall not be
+     * used directly (it's some kind of abstract class).  All members in this
+     * structure are initialized by freefare_get_tags().
+     *
+     * Extra members in derived classes are initialized in the correpsonding
+     * mifare_*_connect() function.
+     */
+    struct freefare_tag
 {
     nfc_device *device;
     nfc_target info;
@@ -206,6 +210,21 @@ struct mifare_desfire_key
     uint8_t aes_version;
 };
 
+struct ev2_session
+{
+    uint8_t ti[EV2_TI_SIZE];     // transaction identifier  
+    uint16_t cmd_ctr;            // command counter
+    uint8_t k_enc[EV2_KEY_SIZE]; // SesAuthENCKey
+    uint8_t k_mac[EV2_KEY_SIZE]; // SesAuthMACKey 
+    
+};
+
+enum ev2_comm_mode {
+EV2_COMM_PLAIN = 0, // no protection on the data
+EV2_COMM_MACED = 1, // data in clear + 8 byte MAC
+EV2_COMM_FULL = 2   // data encrypted + 8 byte MAC
+};
+
 struct mifare_desfire_tag
 {
     struct freefare_tag __tag;
@@ -227,6 +246,7 @@ struct mifare_desfire_tag
     uint32_t selected_application;
     bool version_cached;
     struct mifare_desfire_version_info cached_version;
+    struct ev2_session ev2;
 };
 
 
