@@ -146,20 +146,20 @@ void *assert_crypto_buffer_size(FreefareTag tag, size_t nbytes);
 #define MIFARE_ULTRALIGHT_MAX_PAGE_COUNT 0x30
 // Default timeout (ms) for tag operations
 #define MIFARE_DEFAULT_TIMEOUT 2000
-#define EV2_KEY_SIZE 16 
-#define EV2_BLOCK_SIZE 16 
-#define EV2_TI_SIZE 4 
+#define EV2_KEY_SIZE 16
+#define EV2_BLOCK_SIZE 16
+#define EV2_TI_SIZE 4
 #define EV2_MACT_SIZE 8
 
-    /*
-     * This structure is common to all supported MIFARE targets but shall not be
-     * used directly (it's some kind of abstract class).  All members in this
-     * structure are initialized by freefare_get_tags().
-     *
-     * Extra members in derived classes are initialized in the correpsonding
-     * mifare_*_connect() function.
-     */
-    struct freefare_tag
+/*
+ * This structure is common to all supported MIFARE targets but shall not be
+ * used directly (it's some kind of abstract class).  All members in this
+ * structure are initialized by freefare_get_tags().
+ *
+ * Extra members in derived classes are initialized in the correpsonding
+ * mifare_*_connect() function.
+ */
+struct freefare_tag
 {
     nfc_device *device;
     nfc_target info;
@@ -212,17 +212,17 @@ struct mifare_desfire_key
 
 struct ev2_session
 {
-    uint8_t ti[EV2_TI_SIZE];     // transaction identifier  
+    uint8_t ti[EV2_TI_SIZE];     // transaction identifier
     uint16_t cmd_ctr;            // command counter
     uint8_t k_enc[EV2_KEY_SIZE]; // SesAuthENCKey
-    uint8_t k_mac[EV2_KEY_SIZE]; // SesAuthMACKey 
-    
+    uint8_t k_mac[EV2_KEY_SIZE]; // SesAuthMACKey
 };
 
-enum ev2_comm_mode {
-EV2_COMM_PLAIN = 0, // no protection on the data
-EV2_COMM_MACED = 1, // data in clear + 8 byte MAC
-EV2_COMM_FULL = 2   // data encrypted + 8 byte MAC
+enum ev2_comm_mode
+{
+    EV2_COMM_PLAIN = 0, // no protection on the data
+    EV2_COMM_MACED = 1, // data in clear + 8 byte MAC
+    EV2_COMM_FULL = 2   // data encrypted + 8 byte MAC
 };
 
 struct mifare_desfire_tag
@@ -236,7 +236,8 @@ struct mifare_desfire_tag
     enum
     {
         AS_LEGACY,
-        AS_NEW
+        AS_NEW,
+        AS_EV2
     } authentication_scheme;
     uint8_t authenticated_key_no;
     uint8_t ivect[MAX_CRYPTO_BLOCK_SIZE];
@@ -249,8 +250,6 @@ struct mifare_desfire_tag
     struct ev2_session ev2;
 };
 
-
-
 struct mifare_key_deriver
 {
     MifareDESFireKey master_key;
@@ -259,6 +258,14 @@ struct mifare_key_deriver
     int len;
     int flags;
 };
+
+int ev2_aes_cbc(const uint8_t key[EV2_KEY_SIZE], const uint8_t iv[EV2_BLOCK_SIZE], const uint8_t *in, size_t len, uint8_t *out, int encrypt);
+int ev2_cmac(const uint8_t key[EV2_KEY_SIZE], const uint8_t *msg, size_t len, uint8_t mac[EV2_BLOCK_SIZE]);
+int ev2_derive_session_keys(const uint8_t key[EV2_KEY_SIZE], const uint8_t rnd_a[16], const uint8_t rnd_b[16], struct ev2_session *s);
+int ev2_iv(const struct ev2_session *s, uint8_t label0, uint8_t label1, uint16_t ctr, uint8_t iv[EV2_BLOCK_SIZE]);
+int ev2_build_command(const struct ev2_session *s, enum ev2_comm_mode mode, uint8_t cmd, const uint8_t *hdr, size_t hdr_len, const uint8_t *data, size_t data_len, uint8_t *out, size_t out_size, size_t *out_len);
+int ev2_parse_response(struct ev2_session *s, enum ev2_comm_mode mode, const uint8_t *resp, size_t resp_len, uint8_t *out, size_t *out_len);
+size_t ev2_padded_len(size_t n);
 
 MifareDESFireKey mifare_desfire_session_key_new(const uint8_t rnda[], const uint8_t rndb[], MifareDESFireKey authentication_key);
 const char *mifare_desfire_error_lookup(uint8_t error);
