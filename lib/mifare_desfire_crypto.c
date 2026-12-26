@@ -37,11 +37,14 @@
 
 #include <openssl/aes.h>
 #include <openssl/des.h>
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
 
 #include <stdlib.h>
 #include <err.h>
 #include <string.h>
 #include <strings.h>
+#include <errno.h>
 
 #ifdef WITH_DEBUG
 #include <libutil.h>
@@ -861,4 +864,255 @@ void mifare_cypher_blocks_chained(FreefareTag tag, MifareDESFireKey key, uint8_t
 		mifare_cypher_single_block(key, data + offset, ivect, direction, operation, block_size);
 		offset += block_size;
 	}
+}
+
+/*
+ * MIFARE DESFire EV2/EV3 secure messaging (AES, non-LRP)
+ */
+
+size_t ev2_padded_len(size_t n)
+{
+	return (n / EV2_BLOCK_SIZE + 1) * EV2_BLOCK_SIZE;
+}
+
+/* ---------------------------------------------------------------- AES --- */
+static int aes_ecb_block(const uint8_t key[16], const uint8_t in[16], uint8_t out[16])
+{
+	EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+	int n = 0, ok = 0;
+	if (!ctx)
+		return errno = ENOMEM, -1;
+	if (EVP_EncryptInit_ex(ctx, EVP_aes_128_ecb(), NULL, key, NULL) == 1 && EVP_CIPHER_CTX_set_padding(ctx, 0) == 1 && EVP_EncryptUpdate(ctx, out, &n, in, 16) == 1 && n == 16)
+		ok = 1;
+	EVP_CIPHER_CTX_free(ctx);
+	return ok ? 0 : (errno = EIO, -1);
+}
+
+int ev2_aes_cbc(const uint8_t key[16], const uint8_t iv[16], const uint8_t *in, size_t len, uint8_t *out, int encrypt)
+{
+	EVP_CIPHER_CTX *ctx;
+	int n = 0, ok = 0;
+	if (len % EV2_BLOCK_SIZE)
+		return errno = EINVAL, -1;
+	if (len == 0)
+		return 0;
+	if (!(ctx = EVP_CIPHER_CTX_new()))
+		return errno = ENOMEM, -1;
+	if (EVP_CipherInit_ex(ctx, EVP_aes_128_cbc(), NULL, key, iv, encrypt ? 1 : 0) == 1 &&
+		EVP_CIPHER_CTX_set_padding(ctx, 0) == 1 &&
+		EVP_CipherUpdate(ctx, out, &n, in, (int)len) == 1 && (size_t)n == len)
+		ok = 1;
+	EVP_CIPHER_CTX_free(ctx);
+	return ok ? 0 : (errno = EIO, -1);
+}
+
+/* --------------------------------------------------- AES-CMAC (RFC 4493) -- */
+static void shift_left_xor(const uint8_t in[16], uint8_t out[16])
+{
+	uint8_t carry = (in[0] & 0x80) ? 0x87 : 0x00;
+	for (int i = 0; i < 15; i++)
+		out[i] = (uint8_t)((in[i] << 1) | (in[i + 1] >> 7));
+	out[15] = (uint8_t)((in[15] << 1) ^ carry);
+}
+
+int ev2_cmac(const uint8_t key[16], const uint8_t *msg, size_t len, uint8_t mac[16])
+{
+	uint8_t zero[16] = {0}, l[16], k1[16], k2[16], x[16] = {0}, y[16], last[16];
+	size_t blocks = (len + 15) / 16;
+	int complete = (len != 0) && (len % 16 == 0);
+	if (aes_ecb_block(key, zero, l) < 0)
+		return -1;
+	shift_left_xor(l, k1);
+	shift_left_xor(k1, k2);
+	if (blocks == 0)
+		blocks = 1;
+	for (size_t b = 0; b + 1 < blocks; b++)
+	{
+		for (int i = 0; i < 16; i++)
+			y[i] = x[i] ^ msg[b * 16 + i];
+		if (aes_ecb_block(key, y, x) < 0)
+			return -1;
+	}
+	size_t rem = len - (blocks - 1) * 16;
+	memset(last, 0, 16);
+	if (rem)
+		memcpy(last, msg + (blocks - 1) * 16, rem);
+	if (complete)
+	{
+		for (int i = 0; i < 16; i++)
+			last[i] ^= k1[i];
+	}
+	else
+	{
+		last[rem] = 0x80;
+		for (int i = 0; i < 16; i++)
+			last[i] ^= k2[i];
+	}
+	for (int i = 0; i < 16; i++)
+		y[i] = x[i] ^ last[i];
+	int rc = aes_ecb_block(key, y, mac);
+	OPENSSL_cleanse(l, 16);
+	OPENSSL_cleanse(k1, 16);
+	OPENSSL_cleanse(k2, 16);
+	return rc;
+}
+
+/* ------------------------------------------------------- key derivation -- */
+int ev2_derive_session_keys(const uint8_t key[16], const uint8_t rnd_a[16], const uint8_t rnd_b[16], struct ev2_session *s)
+{
+	uint8_t sv1[32], sv2[32];
+	/* SV = label(6) || A[0..1] || (A[2..7] ^ B[0..5]) || B[6..15] || A[8..15] */
+	static const uint8_t l1[6] = {0xA5, 0x5A, 0x00, 0x01, 0x00, 0x80};
+	static const uint8_t l2[6] = {0x5A, 0xA5, 0x00, 0x01, 0x00, 0x80};
+	memcpy(sv1, l1, 6);
+	memcpy(sv2, l2, 6);
+	for (int i = 0; i < 2; i++)
+		sv1[6 + i] = rnd_a[i];
+	for (int i = 0; i < 6; i++)
+		sv1[8 + i] = rnd_a[2 + i] ^ rnd_b[i];
+	memcpy(sv1 + 14, rnd_b + 6, 10);
+	memcpy(sv1 + 24, rnd_a + 8, 8);
+	memcpy(sv2 + 6, sv1 + 6, 26);
+	int rc = ev2_cmac(key, sv1, 32, s->k_enc);
+	if (rc == 0)
+		rc = ev2_cmac(key, sv2, 32, s->k_mac);
+	return rc;
+}
+
+int ev2_iv(const struct ev2_session *s, uint8_t label0, uint8_t label1, uint16_t ctr, uint8_t iv[16])
+{
+	uint8_t block[16] = {0};
+	block[0] = label0;
+	block[1] = label1;
+	memcpy(block + 2, s->ti, EV2_TI_SIZE);
+	block[6] = (uint8_t)(ctr & 0xFF);
+	block[7] = (uint8_t)(ctr >> 8);
+	return aes_ecb_block(s->k_enc, block, iv);
+}
+
+/* ------------------------------------------------------------ MAC helper -- */
+/* MACt = bytes 1,3,5,...,15 of CMAC(k_mac, first || ctr_le || TI || body). */
+static int mact(const struct ev2_session *s, uint8_t first, uint16_t ctr,
+				const uint8_t *hdr, size_t hdr_len, const uint8_t *body, size_t body_len,
+				uint8_t out[EV2_MACT_SIZE])
+{
+	uint8_t buf[1 + 2 + EV2_TI_SIZE + 512], full[16];
+	size_t n = 0;
+	if (hdr_len + body_len > 512)
+		return errno = ENOBUFS, -1;
+	buf[n++] = first;
+	buf[n++] = (uint8_t)(ctr & 0xFF);
+	buf[n++] = (uint8_t)(ctr >> 8);
+	memcpy(buf + n, s->ti, EV2_TI_SIZE);
+	n += EV2_TI_SIZE;
+	if (hdr_len)
+	{
+		memcpy(buf + n, hdr, hdr_len);
+		n += hdr_len;
+	}
+	if (body_len)
+	{
+		memcpy(buf + n, body, body_len);
+		n += body_len;
+	}
+	if (ev2_cmac(s->k_mac, buf, n, full) < 0)
+		return -1;
+	for (int i = 0; i < EV2_MACT_SIZE; i++)
+		out[i] = full[2 * i + 1];
+	return 0;
+}
+
+/* --------------------------------------------------------------- command -- */
+int ev2_build_command(const struct ev2_session *s, enum ev2_comm_mode mode, uint8_t cmd, const uint8_t *hdr, size_t hdr_len, const uint8_t *data, size_t data_len, uint8_t *out, size_t out_size, size_t *out_len)
+{
+	uint8_t iv[16];
+	size_t n = 0, body_len = data_len;
+	int encrypt = (mode == EV2_COMM_FULL && data_len > 0);
+	if (encrypt)
+		body_len = ev2_padded_len(data_len);
+	size_t need = 1 + hdr_len + body_len + (mode == EV2_COMM_PLAIN ? 0 : EV2_MACT_SIZE);
+	if (need > out_size)
+		return errno = ENOBUFS, -1;
+	if ((hdr_len && !hdr) || (data_len && !data))
+		return errno = EINVAL, -1;
+	out[n++] = cmd;
+	if (hdr_len)
+	{
+		memcpy(out + n, hdr, hdr_len);
+		n += hdr_len;
+	}
+	if (encrypt)
+	{
+		uint8_t padded[512];
+		if (body_len > sizeof(padded))
+			return errno = ENOBUFS, -1;
+		memcpy(padded, data, data_len);
+		padded[data_len] = 0x80;
+		memset(padded + data_len + 1, 0, body_len - data_len - 1);
+		if (ev2_iv(s, 0xA5, 0x5A, s->cmd_ctr, iv) < 0 ||
+			ev2_aes_cbc(s->k_enc, iv, padded, body_len, out + n, 1) < 0)
+			return -1;
+		OPENSSL_cleanse(padded, sizeof(padded));
+		n += body_len;
+	}
+	else if (data_len)
+	{
+		memcpy(out + n, data, data_len);
+		n += data_len;
+	}
+	if (mode != EV2_COMM_PLAIN)
+	{
+		/* MAC input: Cmd || CmdCtr || TI || CmdHeader || (encrypted) CmdData */
+		if (mact(s, cmd, s->cmd_ctr, hdr, hdr_len, out + 1 + hdr_len, body_len, out + n) < 0)
+			return -1;
+		n += EV2_MACT_SIZE;
+	}
+	*out_len = n;
+	return 0;
+}
+
+/* -------------------------------------------------------------- response -- */
+int ev2_parse_response(struct ev2_session *s, enum ev2_comm_mode mode, const uint8_t *resp, size_t resp_len, uint8_t *out, size_t *out_len)
+{
+	uint8_t expect[EV2_MACT_SIZE], iv[16];
+	size_t data_len;
+	s->cmd_ctr++; 
+
+	if (mode == EV2_COMM_PLAIN)
+	{
+		if (resp_len)
+			memcpy(out, resp, resp_len);
+		*out_len = resp_len;
+		return 0;
+	}
+	if (resp_len < EV2_MACT_SIZE)
+		return errno = EBADMSG, -1;
+	data_len = resp_len - EV2_MACT_SIZE;
+
+	/* MAC input: RC(0x00) || CmdCtr(after) || TI || RespData (as received) */
+	if (mact(s, 0x00, s->cmd_ctr, NULL, 0, resp, data_len, expect) < 0)
+		return -1;
+	if (CRYPTO_memcmp(expect, resp + data_len, EV2_MACT_SIZE) != 0)
+		return errno = EBADMSG, -1;
+	if (mode == EV2_COMM_MACED || data_len == 0)
+	{
+		if (data_len)
+			memcpy(out, resp, data_len);
+		*out_len = data_len;
+		return 0;
+	}
+
+	if (data_len % EV2_BLOCK_SIZE)
+		return errno = EBADMSG,
+			   -1;
+	if (ev2_iv(s, 0x5A, 0xA5, s->cmd_ctr, iv) < 0 ||
+		ev2_aes_cbc(s->k_enc, iv, resp, data_len, out, 0) < 0)
+		return -1;
+	size_t n = data_len;
+	while (n > 0 && out[n - 1] == 0x00)
+		n--;
+	if (n == 0 || out[n - 1] != 0x80)
+		return errno = EBADMSG, -1;
+	*out_len = n - 1;
+	return 0;
 }
