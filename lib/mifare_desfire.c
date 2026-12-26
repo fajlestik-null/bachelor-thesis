@@ -45,6 +45,7 @@
 #include <libutil.h>
 #endif
 
+#include <openssl/crypto.h>
 #include <openssl/rand.h>
 
 #include <freefare.h>
@@ -530,6 +531,306 @@ int mifare_desfire_authenticate_aes(FreefareTag tag, uint8_t key_no, MifareDESFi
 {
     return authenticate(tag, AUTHENTICATE_AES, key_no, key);
 }
+
+/* EV2-BEGIN ----------------------------------------------------------------
+ *
+ * MIFARE DESFire EV2/EV3 secure AES messaging .
+ */
+
+#define AUTHENTICATE_EV2_FIRST 0x71
+#define EV2_MAX_FRAME 512
+
+static void ev2_drop_session(FreefareTag tag)
+{
+    OPENSSL_cleanse(&MIFARE_DESFIRE(tag)->ev2, sizeof(MIFARE_DESFIRE(tag)->ev2));
+    MIFARE_DESFIRE(tag)->authenticated_key_no = NOT_YET_AUTHENTICATED;
+}
+
+/*
+ * AuthenticateEV2First with an AES-128 key.  
+ * On success the tag holds an EV2 session (TI, CmdCtr = 0, SesAuthENCKey, SesAuthMACKey).
+ */
+int mifare_desfire_authenticate_ev2_first(FreefareTag tag, uint8_t key_no, MifareDESFireKey key)
+{
+    static const uint8_t zero_iv[16] = {0};
+    uint8_t cmd1[3] = {AUTHENTICATE_EV2_FIRST, key_no, 0x00 /* LenCap */};
+    uint8_t cmd2[33] = {0xAF};
+    uint8_t res[MAX_RAPDU_SIZE + 4];
+    size_t res_n;
+    uint8_t rnd_a[16], rnd_b[16], token[32], plain[32];
+    struct ev2_session s;
+    ASSERT_ACTIVE(tag);
+    ASSERT_NOT_NULL(key);
+
+    if (key->type != MIFARE_KEY_AES128)
+    {
+        return errno = EINVAL, -1;
+    }
+
+    free(MIFARE_DESFIRE(tag)->session_key);
+    MIFARE_DESFIRE(tag)->session_key = NULL;
+    ev2_drop_session(tag);
+    memset(&s, 0, sizeof(s));
+
+    /* Part 1: PCD -> PICC: key number; PICC -> PCD: E(K, RndB) */
+    if (MIFARE_DESFIRE_TRANSCEIVE(tag, cmd1, sizeof(cmd1), res, sizeof(res), &res_n) < 0)
+    {
+        return -1;
+    }
+
+    if (res_n != 17 || res[16] != ADDITIONAL_FRAME)
+    {
+        return errno = EIO, -1;
+    }
+
+    if (ev2_aes_cbc(key->data, zero_iv, res, 16, rnd_b, 0) < 0)
+    {
+        return -1;
+    }
+
+    if (RAND_bytes(rnd_a, sizeof(rnd_a)) != 1)
+    {
+        return errno = EIO, -1;
+    }
+
+    /* Part 2: PCD -> PICC: E(K, RndA || RndB'), RndB' = RndB <<< 8 bits */
+    memcpy(token, rnd_a, 16);
+    memcpy(token + 16, rnd_b + 1, 15);
+    token[31] = rnd_b[0];
+
+    if (ev2_aes_cbc(key->data, zero_iv, token, 32, cmd2 + 1, 1) < 0)
+    {
+        return -1;
+    }
+
+    if (MIFARE_DESFIRE_TRANSCEIVE(tag, cmd2, sizeof(cmd2), res, sizeof(res), &res_n) < 0)
+    {
+        return -1;
+    }
+
+    if (res_n != 33 || res[32] != OPERATION_OK)
+    {
+        return errno = EIO, -1;
+    }
+    /* PICC -> PCD: E(K, TI || RndA' || PDcap2 || PCDcap2) */
+    if (ev2_aes_cbc(key->data, zero_iv, res, 32, plain, 0) < 0)
+    {
+        return -1;
+    }
+
+    /* RndA' = RndA <<< 8 bits */
+    if (memcmp(plain + 4, rnd_a + 1, 15) != 0 || plain[4 + 15] != rnd_a[0])
+    {
+        OPENSSL_cleanse(rnd_a, sizeof(rnd_a));
+        return errno = EACCES, -1;
+    }
+
+    memcpy(s.ti, plain, EV2_TI_SIZE);
+    s.cmd_ctr = 0;
+
+    if (ev2_derive_session_keys(key->data, rnd_a, rnd_b, &s) < 0)
+    {
+        return -1;
+    }
+
+    MIFARE_DESFIRE(tag)->ev2 = s;
+    MIFARE_DESFIRE(tag)->authentication_scheme = AS_EV2;
+    MIFARE_DESFIRE(tag)->authenticated_key_no = key_no;
+    OPENSSL_cleanse(&s, sizeof(s));
+    OPENSSL_cleanse(rnd_a, sizeof(rnd_a));
+    OPENSSL_cleanse(rnd_b, sizeof(rnd_b));
+    OPENSSL_cleanse(plain, sizeof(plain));
+
+    return 0;
+}
+
+/*
+ * One APDU round trip: send msg, append the response data (without the status
+ * byte) to resp, and report the card's status byte in *status.
+ */
+static int ev2_exchange(FreefareTag tag, const uint8_t *msg, size_t msg_len, uint8_t *resp, size_t resp_size, size_t *resp_len, uint8_t *status)
+{
+    uint8_t res[MAX_RAPDU_SIZE + 4];
+    size_t res_n;
+
+    if (MIFARE_DESFIRE_TRANSCEIVE(tag, msg, msg_len, res, sizeof(res), &res_n) < 0)
+    {
+        return -1;
+    }
+
+    if (res_n < 1)
+    {
+        return errno = EIO, -1;
+    }
+
+    if (*resp_len + (res_n - 1) > resp_size)
+    {
+        return errno = ENOBUFS, -1;
+    }
+
+    memcpy(resp + *resp_len, res, res_n - 1);
+    *resp_len += res_n - 1;
+    *status = res[res_n - 1];
+
+    return 0;
+}
+
+/*
+ * Step 1: send the complete command frame, split over as many APDUs as needed.
+ * Every chunk after the first starts with 0xAF ("additional frame").  Until the
+ * last chunk is out, the card must answer 0xAF ("send more").  Whatever the
+ * card answers to the last chunk is left in resp / *status.
+ */
+static int ev2_send_request(FreefareTag tag, const uint8_t *frame, size_t frame_len, uint8_t *resp, size_t resp_size, size_t *resp_len, uint8_t *status)
+{
+    uint8_t d[MAX_CAPDU_SIZE];
+    size_t sent = 0;
+    while (sent < frame_len)
+    {
+        size_t dn = 0;
+
+        if (sent > 0)
+        {
+            d[dn++] = ADDITIONAL_FRAME;
+        }
+
+        size_t chunk = MIN((size_t)MAX_CAPDU_SIZE - dn, frame_len - sent);
+        memcpy(d + dn, frame + sent, chunk);
+        dn += chunk;
+        sent += chunk;
+
+        if (ev2_exchange(tag, d, dn, resp, resp_size, resp_len, status) < 0)
+        {
+            return -1;
+        }
+
+        if (sent < frame_len && *status != ADDITIONAL_FRAME)
+        {
+            return errno = EIO, -1; /* the card gave up */
+        }
+    }
+
+    return 0;
+}
+
+/*
+ * Step 2: while the card keeps answering 0xAF, ask for the next response frame.
+ * Succeeds only if the final status is 0x00.
+ */
+static int ev2_collect_response(FreefareTag tag, uint8_t *resp, size_t resp_size, size_t *resp_len, uint8_t *status)
+{
+    const uint8_t more = ADDITIONAL_FRAME;
+    while (*status == ADDITIONAL_FRAME)
+    {
+        if (ev2_exchange(tag, &more, 1, resp, resp_size, resp_len, status) < 0)
+        {
+            return -1;
+        }
+    }
+
+    if (*status != OPERATION_OK)
+    {
+        MIFARE_DESFIRE(tag)->last_picc_error = *status;
+
+        return errno = EIO, -1;
+    }
+
+    return 0;
+}
+
+/*
+ * Run one command: build the frame, send it, collect the whole response, then verify / decrypt it.
+ */
+static int ev2_run_command(FreefareTag tag, enum ev2_comm_mode mode, uint8_t cmd, const uint8_t *hdr, size_t hdr_len, const uint8_t *data, size_t data_len, uint8_t *out, size_t out_size, size_t *out_len)
+{
+    uint8_t frame[EV2_MAX_FRAME], resp[EV2_MAX_FRAME], plain[EV2_MAX_FRAME];
+    size_t frame_len, resp_len = 0, plain_len = 0;
+    uint8_t status = 0;
+    int rc;
+
+    if (ev2_build_command(&MIFARE_DESFIRE(tag)->ev2, mode, cmd, hdr, hdr_len, data, data_len, frame, sizeof(frame), &frame_len) < 0)
+    {
+        return -1;
+    }
+
+    if (ev2_send_request(tag, frame, frame_len, resp, sizeof(resp), &resp_len, &status) < 0)
+    {
+        return -1;
+    }
+
+    if (ev2_collect_response(tag, resp, sizeof(resp), &resp_len, &status) < 0)
+    {
+        return -1;
+    }
+
+    rc = ev2_parse_response(&MIFARE_DESFIRE(tag)->ev2, mode, resp, resp_len, plain, &plain_len);
+
+    if (rc == 0 && plain_len > out_size)
+    {
+        rc = (errno = ENOBUFS, -1);
+    }
+
+    if (rc == 0)
+    {
+        memcpy(out, plain, plain_len);
+        *out_len = plain_len;
+    }
+
+    OPENSSL_cleanse(plain, sizeof(plain));
+
+    return rc;
+}
+
+/*
+ * Execute one command inside an EV2 secure messaging session.
+ *
+ * Any failure drops the sessio -> the caller must authenticate again.
+ */
+static int ev2_transceive(FreefareTag tag, enum ev2_comm_mode mode, uint8_t cmd, const uint8_t *hdr, size_t hdr_len, const uint8_t *data, size_t data_len, uint8_t *out, size_t out_size, size_t *out_len)
+{
+    ASSERT_ACTIVE(tag);
+    if (MIFARE_DESFIRE(tag)->authentication_scheme != AS_EV2 || MIFARE_DESFIRE(tag)->authenticated_key_no == NOT_YET_AUTHENTICATED)
+    {
+        return errno = EINVAL, -1;
+    }
+
+    int rc = ev2_run_command(tag, mode, cmd, hdr, hdr_len, data, data_len, out, out_size, out_len);
+
+    if (rc < 0)
+    {
+        int saved = errno;
+        ev2_drop_session(tag);
+        errno = saved;
+    }
+
+    return rc;
+}
+
+/*
+ * GetKeyVersion (0x64) inside an EV2 session - communication mode MAC.
+ */
+int mifare_desfire_ev2_get_key_version(FreefareTag tag, uint8_t key_no, uint8_t *version)
+{
+    uint8_t out[16];
+    size_t out_n;
+    ASSERT_NOT_NULL(version);
+
+    if (ev2_transceive(tag, EV2_COMM_MACED, 0x64, &key_no, 1, NULL, 0, out, sizeof(out), &out_n) < 0)
+    {
+        return -1;
+    }
+
+    if (out_n < 1)
+    {
+        return errno = EIO, -1;
+    }
+
+    *version = out[0];
+
+    return 0;
+}
+
+/* EV2-END ------------------------------------------------------------------ */
 
 int mifare_desfire_change_key_settings(FreefareTag tag, uint8_t settings)
 {
