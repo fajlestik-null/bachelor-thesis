@@ -466,6 +466,8 @@ extern "C"
 	int mifare_desfire_authenticate(FreefareTag tag, uint8_t key_no, MifareDESFireKey key);
 	int mifare_desfire_authenticate_iso(FreefareTag tag, uint8_t key_no, MifareDESFireKey key);
 	int mifare_desfire_authenticate_aes(FreefareTag tag, uint8_t key_no, MifareDESFireKey key);
+	int mifare_desfire_authenticate_ev2_first(FreefareTag tag, uint8_t key_no, MifareDESFireKey key);
+	int mifare_desfire_ev2_get_key_version(FreefareTag tag, uint8_t key_no, uint8_t *version);
 	int mifare_desfire_change_key_settings(FreefareTag tag, uint8_t settings);
 	int mifare_desfire_get_key_settings(FreefareTag tag, uint8_t *settings, uint8_t *max_keys);
 	int mifare_desfire_change_key(FreefareTag tag, uint8_t key_no, MifareDESFireKey new_key, MifareDESFireKey old_key);
